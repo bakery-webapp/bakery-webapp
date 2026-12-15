@@ -77,6 +77,7 @@
         }
         .price-group { display: flex; flex-direction: column; }
         .product-price { font-weight: 700; font-size: 14px; }
+        .availability-note { font-size: 11px; color: var(--brand); line-height: 1.35; margin: 4px 0 6px; }
         .product-weight { font-size: 10px; color: #999999; }
         .action-container { width: 80px; height: 32px; display: flex; justify-content: flex-end; align-items: center; }
 
@@ -201,7 +202,7 @@
         </div>
         <div class="shop-note">
             Заказ, оформленный до 18:00 (МСК), выдаём завтра, после 18:00 — послезавтра.
-            Можно выбрать и любой другой день.
+            Можно выбрать другой доступный день с учётом дат выдачи товаров. Получение заказа до 20:00 (МСК).
         </div>
 
         <div class="sticky-top">
@@ -221,7 +222,7 @@
         <div class="section-title">Дата выдачи</div>
         <div class="date-chips" id="dateChips"></div>
         <div class="hint" id="datesNote"></div>
-        <div class="hint">Самовывоз: ул. Нижние Мнёвники, 9, ЖК Остров, квартал 1, этаж 1.</div>
+        <div class="hint">Самовывоз: ул. Нижние Мнёвники, 9, ЖК Остров, квартал 1, этаж 1. Получение до 20:00 (МСК).</div>
 
         <div class="section-title">Ваши данные</div>
         <input type="text" id="custName" placeholder="Имя" maxlength="60" autocomplete="name">
@@ -277,7 +278,7 @@
 
         // ================= НАСТРОЙКИ МАГАЗИНА =================
         const MAX_QTY = 10;          // максимум штук одной позиции в заказе
-        const DAYS_AHEAD = 14;       // на сколько дней вперёд можно заказать
+        const DAYS_AHEAD = 30;       // на сколько дней вперёд можно заказать
         const CUTOFF_HOUR = 18;      // до 18:00 (МСК) — выдача завтра, после — послезавтра
 
         // Стоп-лист: сюда записываем id товаров, которых нет в наличии.
@@ -285,14 +286,14 @@
         const STOP_LIST = [];
 
         // Закрытые даты выдачи.
-        // Каждый год: с 30 декабря по 7 января (формат ММ-ДД). Переход через Новый год учтён.
-        const CLOSED_EVERY_YEAR = [{ from: '12-30', to: '01-07' }];
+        // Ежегодное автоматическое закрытие отключено.
+        const CLOSED_EVERY_YEAR = []; // закрытия только из таблицы
         // Отдельные закрытые даты (формат ГГГГ-ММ-ДД), например: ['2026-11-04']
         const CLOSED_DATES = [];
 
         // Условия заказа (показываются при оформлении, клиент ставит галочку).
         // ЧЕРНОВИК: перед запуском согласуйте формулировку (см. вопрос про юридическую часть).
-        const TERMS_TEXT = 'Заказ хранится до закрытия точки в день выдачи. Не забранный вовремя заказ возврату не подлежит. Отменить заказ можно до 18:00 накануне даты выдачи.';
+        const TERMS_TEXT = 'Заказ хранится до 20:00 (МСК) в день выдачи. Не забранный вовремя заказ возврату не подлежит. Отменить заказ можно до 18:00 накануне даты выдачи.';
 
         // Согласие на обработку персональных данных (отдельная галочка).
         // CONSENT_VERSION уходит боту вместе с заказом и сохраняется в базе. МЕНЯЙТЕ версию каждый раз,
@@ -328,7 +329,7 @@
         // Товар недоступен, если он в STOP_LIST или в таблице стоит «в наличии = нет»
         function isStopped(id) {
             const p = products.find(x => x.id === id);
-            return STOP_LIST.indexOf(id) !== -1 || !!(p && p.inStock === false);
+            return STOP_LIST.indexOf(id) !== -1 || !!(p && (p.inStock === false || !p.datesValid));
         }
         // Максимум штук: лимит товара из таблицы или общий MAX_QTY
         function maxQty(id) {
@@ -402,6 +403,7 @@
 
         // Закрытые даты из таблицы (лист «Закрытые_даты»): [{start, end, reason}], заполняется loadClosedDates()
         let closedRanges = [];
+        let closedState = "loading";
 
         // Причина закрытия даты (для подсказки под датой). Нет данных — null.
         function reasonFor(iso) {
@@ -426,28 +428,73 @@
             return Array.from({ length: DAYS_AHEAD }, (_, i) => new Date(Date.UTC(n.y, n.m - 1, n.d + start + i)));
         }
 
-        // Только те даты, на которые можно оформить заказ
+        const HOLIDAY_CATEGORY = 'новогоднее меню';
+        const WEEKDAYS = ['пн','вт','ср','чт','пт','сб','вс'];
+        const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        function availabilityDate(s) {
+            s = (s || '').trim();
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(s) && !/^\d{2}\.\d{2}\.\d{4}$/.test(s)) return null;
+            const iso = parseFlexDate(s), d = new Date(iso + 'T00:00:00Z');
+            return Number.isFinite(d.getTime()) && isoDate(d) === iso ? iso : null;
+        }
+        function availabilityList(s, parser) {
+            if (!s.trim()) return { values: [], valid: true };
+            const tokens = s.split(/[,;\n]+/).map(x => x.trim()).filter(Boolean);
+            const values = tokens.map(parser);
+            return { values: values.filter(x => x !== null), valid: tokens.length > 0 && values.every(x => x !== null) };
+        }
+        function productDateAllowed(p, iso) {
+            if (!p || !p.datesValid) return false;
+            if ((p.dateFrom && iso < p.dateFrom) || (p.dateTo && iso > p.dateTo)) return false;
+            if (p.onlyDates.length && !p.onlyDates.includes(iso)) return false;
+            const weekday = (new Date(iso + 'T00:00:00Z').getUTCDay() + 6) % 7;
+            if (p.productWeekdays.length && !p.productWeekdays.includes(weekday)) return false;
+            if (p.cat.trim().toLowerCase() !== HOLIDAY_CATEGORY && p.ordinaryWeekdays.length) {
+                if (!p.ordinaryWeekdays.includes(weekday) && !p.ordinaryExceptions.includes(iso)) return false;
+            }
+            return true;
+        }
+        function cartAllowsDate(iso) {
+            return Object.keys(cart).every(id => productDateAllowed(products.find(p => p.id === id), iso));
+        }
         function availableDates() {
-            return windowDates().filter(dt => !isClosed(isoDate(dt)));
+            return closedState === 'ready' ? windowDates().filter(dt => !isClosed(isoDate(dt)) && cartAllowsDate(isoDate(dt))) : [];
+        }
+        function dateLabel(iso) { return iso.split('-').reverse().join('.'); }
+        function productAvailabilityText(p) {
+            if (!p.datesValid) return 'Даты выдачи уточняются';
+            const parts = [];
+            if (p.dateFrom) parts.push('с ' + dateLabel(p.dateFrom));
+            if (p.dateTo) parts.push('по ' + dateLabel(p.dateTo));
+            if (p.onlyDates.length) parts.push('только ' + p.onlyDates.map(dateLabel).join(', '));
+            if (p.productWeekdays.length) parts.push('только ' + p.productWeekdays.map(i => WEEKDAYS[i]).join(', '));
+            if (p.cat.trim().toLowerCase() !== HOLIDAY_CATEGORY && p.ordinaryWeekdays.length) {
+                parts.push(p.ordinaryWeekdays.map(i => WEEKDAYS[i]).join(', '));
+                if (p.ordinaryExceptions.length) parts.push('также ' + p.ordinaryExceptions.map(dateLabel).join(', '));
+            }
+            return parts.length ? 'Выдача: ' + parts.join(' · ') : '';
         }
         // @@DATES-END
 
         function renderDateChips() {
             const dates = windowDates();                              // показываем все дни окна целиком
-            const openDates = dates.filter(dt => !isClosed(isoDate(dt)));
+            const openDates = availableDates();
 
             if (!openDates.map(isoDate).includes(selectedDate)) {
                 selectedDate = openDates.length ? isoDate(openDates[0]) : null;
             }
 
-            document.getElementById('datesNote').textContent = openDates.length === 0
-                ? 'Сейчас все ближайшие даты закрыты. Загляните позже или напишите нам.'
-                : (openDates.length < dates.length ? 'Серым — даты, недоступные для выдачи (см. причину под датой).' : '');
+            document.getElementById('datesNote').textContent = closedState !== 'ready'
+                ? (closedState === 'loading' ? 'Проверяем даты выдачи…' : 'Не удалось загрузить даты. Откройте каталог заново.')
+                : openDates.length === 0
+                ? 'Нет общей доступной даты выдачи. Измените корзину или оформите товары отдельными заказами.'
+                : (openDates.length < dates.length ? 'Серым — недоступные даты с учётом всех товаров в корзине.' : '');
 
             document.getElementById('dateChips').innerHTML = dates.map(dt => {
                 const iso = isoDate(dt);
-                const closed = isClosed(iso);
-                const reason = closed ? reasonFor(iso) : null;
+                const globallyClosed = isClosed(iso);
+                const closed = closedState !== "ready" || globallyClosed || !cartAllowsDate(iso);
+                const reason = globallyClosed ? reasonFor(iso) : (closed ? "недоступно" : null);
                 const wd = dt.toLocaleDateString('ru-RU', { timeZone: 'UTC', weekday: 'short' });
                 const dm = dt.toLocaleDateString('ru-RU', { timeZone: 'UTC', day: 'numeric', month: 'short' });
                 const isNearest = !closed && openDates.length && iso === isoDate(openDates[0]);
@@ -455,12 +502,12 @@
                 const click = closed ? '' : `onclick="pickDate('${iso}')"`;
                 const tip = reason ? ` title="${reason.replace(/"/g, '&quot;')}"` : '';
                 return `<div class="date-chip ${closed ? 'disabled' : ''} ${iso === selectedDate ? 'active' : ''}" ${click}${tip}>
-                    ${wd}<b>${dm}</b><small>${label}</small></div>`;
+                    ${wd}<b>${dm}</b><small>${esc(label)}</small></div>`;
             }).join('');
         }
 
         function pickDate(iso) {
-            if (isClosed(iso)) return;   // на всякий случай — такие даты и так некликабельны
+            if (!availableDates().map(isoDate).includes(iso)) return;
             selectedDate = iso;
             renderDateChips();
         }
@@ -470,7 +517,8 @@
 
         // Категории берутся из самих товаров (порядок — по первому появлению)
         function getCategories() {
-            return [...new Set(products.map(p => p.cat))];
+            const cats = [...new Set(products.map(p => p.cat))];
+            return cats.sort((a,b) => Number(b.trim().toLowerCase() === HOLIDAY_CATEGORY) - Number(a.trim().toLowerCase() === HOLIDAY_CATEGORY));
         }
 
         function renderCategories() {
@@ -531,6 +579,7 @@
                             </div>
                             <div class="product-title">${p.name}</div>
                             <div class="product-desc">${p.desc}</div>
+                            ${productAvailabilityText(p) ? `<div class="availability-note">${esc(productAvailabilityText(p))}</div>` : ""}
                         </div>
                         <div class="product-footer">
                             <div class="price-group">
@@ -549,7 +598,7 @@
         // Кнопка «+», счётчик или надпись «Нет в наличии»
         function getActionHTML(id, count) {
             if (isStopped(id)) {
-                return `<span class="soldout-label">Нет в наличии</span>`;
+                return `<span class="soldout-label">Недоступно</span>`;
             }
             if (count === 0) {
                 return `<button class="add-btn" onclick="changeCount('${id}', 1)">+</button>`;
@@ -604,6 +653,7 @@
                         <div class="cart-info">
                             <div class="cart-name">${p.name}</div>
                             <div class="cart-sub">${p.price} ₽ × ${qty} = ${sum} ₽${qty >= maxQty(id) ? ' · максимум' : ''}</div>
+                            ${productAvailabilityText(p) ? `<div class="availability-note">${esc(productAvailabilityText(p))}</div>` : ""}
                         </div>
                         <div class="counter">
                             <button onclick="changeCount('${id}', -1)">-</button>
@@ -673,7 +723,8 @@
                 <img class="modal-img" src="${p.img}" alt="${p.name}" onerror="this.style.opacity='0';">
                 <div class="modal-title">${p.name}</div>
                 <div class="modal-weight">${p.weight}</div>
-                <div class="modal-desc">${p.desc}</div>`;
+                <div class="modal-desc">${p.desc}</div>
+                ${productAvailabilityText(p) ? `<div class="availability-note">${esc(productAvailabilityText(p))}</div>` : ""}`;
 
             if (p.composition) {
                 html += `<h4>Состав</h4><div class="modal-text">${p.composition}</div>`;
@@ -763,7 +814,7 @@
             // Проверяем, что выбранная дата всё ещё доступна (вдруг перевалило за 18:00)
             const dates = availableDates().map(isoDate);
             if (dates.length === 0) {
-                notify('Сейчас приём заказов закрыт. Загляните позже или напишите нам.');
+                notify(closedState !== 'ready' ? 'Не удалось проверить даты. Откройте каталог заново.' : 'Нет общей даты выдачи. Измените корзину или оформите отдельные заказы.');
                 return;
             }
             if (!dates.includes(selectedDate)) {
@@ -795,8 +846,8 @@
             const items = Object.keys(cart)
                 .filter(id => products.some(p => p.id === id) && !isStopped(id))
                 .map(id => ({ id: id, qty: cart[id] }));
-            if (items.length === 0) {
-                notify('Товары из корзины сейчас недоступны. Вернитесь в каталог и выберите другие.');
+            if (items.length === 0 || items.length !== Object.keys(cart).length) {
+                notify('Некоторые товары из корзины сейчас недоступны. Вернитесь в каталог и измените корзину.');
                 return;
             }
 
@@ -859,6 +910,14 @@
             const idx = name => head.indexOf(name);
             const get = (r, name) => { const i = idx(name); return i === -1 ? '' : (r[i] || '').trim(); };
             const yes = v => ['нет', 'no', 'false', '0'].indexOf(String(v).trim().toLowerCase()) === -1;
+            function setting(name) {
+                const values = [...new Set(rows.map(r => get(r, name)).filter(Boolean))];
+                return {text: values.length === 1 ? values[0] : '', valid: values.length <= 1};
+            }
+            const ws = setting('дни обычного меню'), es = setting('исключения обычного меню');
+            const weekdays = availabilityList(ws.text, x => { const i = WEEKDAYS.indexOf(x.toLowerCase()); return i < 0 ? null : i; });
+            const exceptions = availabilityList(es.text, availabilityDate);
+            const ordinaryValid = ws.valid && es.valid && weekdays.valid && exceptions.valid;
 
             const list = [];
             rows.forEach(r => {
@@ -868,9 +927,19 @@
                 let weight = get(r, 'вес');
                 if (/^\d+$/.test(weight)) weight += 'г';
                 const kcal = csvNum(get(r, 'ккал'));
+                const catRaw = get(r, 'категория') || 'Другое';
+                const holiday = catRaw.toLowerCase() === HOLIDAY_CATEGORY;
+                const startRaw = get(r, 'доступен с'), endRaw = get(r, 'доступен по');
+                const start = availabilityDate(startRaw), end = availabilityDate(endRaw);
+                const only = availabilityList(get(r, 'только на даты'), availabilityDate);
+                const productWeekdays = availabilityList(get(r, 'дни выдачи'), x => { const i = WEEKDAYS.indexOf(x.toLowerCase()); return i < 0 ? null : i; });
+                const valid = (!startRaw || !!start) && (!endRaw || !!end) && only.valid && productWeekdays.valid && !(start && end && start > end) && (holiday || ordinaryValid);
                 list.push({
                     id: id,
-                    cat: get(r, 'категория') || 'Другое',
+                    cat: holiday ? 'Новогоднее меню' : catRaw,
+                    dateFrom: start, dateTo: end, onlyDates: only.values, datesValid: valid,
+                    ordinaryWeekdays: weekdays.values, ordinaryExceptions: exceptions.values,
+                    productWeekdays: productWeekdays.values,
                     name: name,
                     desc: get(r, 'описание'),
                     weight: weight,
@@ -943,15 +1012,18 @@
         }
 
         async function loadClosedDates() {
-            if (!CLOSED_DATES_CSV_URL) return;
+            if (!CLOSED_DATES_CSV_URL) { closedState = "error"; if (view === "cart") renderDateChips(); return; }
             try {
                 const res = await fetch(CLOSED_DATES_CSV_URL, { cache: 'no-store' });
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 closedRanges = csvToClosedRanges(await res.text());
+                closedState = "ready";
                 if (view === 'cart') renderDateChips();   // экран выбора даты уже открыт — обновим сразу
             } catch (e) {
                 // Таблица недоступна — остаёмся без списка закрытых дат из неё.
                 // Страховка CLOSED_EVERY_YEAR (Новый год) при этом продолжает работать.
+                closedState = 'error';
+                if (view === 'cart') renderDateChips();
                 console.warn('Закрытые даты из таблицы не загрузились:', e);
             }
         }
